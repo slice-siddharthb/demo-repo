@@ -38,7 +38,9 @@ import traceback
 import uuid
 from datetime import datetime, timedelta
 
+import boto3
 import pytz
+from botocore.exceptions import ClientError
 from pyspark.sql import SparkSession, functions as F
 from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
@@ -46,7 +48,10 @@ from slack_sdk.errors import SlackApiError
 # ============================================================
 # CONFIG
 # ============================================================
-SLACK_TOKEN = "xoxb-83558088837-4102059664416-RpjbEkW1lFzUsVv9XYBs3Uqt"
+# Slack credentials are fetched from AWS Secrets Manager at runtime — see
+# get_secrets() below. The secret JSON must contain a "slack_token" field.
+SLACK_SECRET_NAME = "prod/data/analytics/common-token"
+SLACK_SECRET_REGION = "ap-south-1"
 SLACK_CHANNEL = "C0AG94SB9DW"
 LOCAL_TMP_DIR = "/tmp/email_risk_assessment"
 
@@ -90,6 +95,27 @@ os.makedirs(LOCAL_TMP_DIR, exist_ok=True)
 # ============================================================
 def log(msg: str) -> None:
     print(f"[INFO] {msg}", flush=True)
+
+
+def get_secrets(secret_name: str, region_name: str = SLACK_SECRET_REGION) -> dict:
+    """Fetch a JSON secret from AWS Secrets Manager and return it as a dict."""
+    session = boto3.session.Session()
+    client = session.client(service_name="secretsmanager", region_name=region_name)
+    try:
+        response = client.get_secret_value(SecretId=secret_name)
+    except ClientError as e:
+        code = e.response.get("Error", {}).get("Code")
+        if code == "ResourceNotFoundException":
+            raise Exception(f"The requested secret {secret_name} was not found")
+        if code == "InvalidRequestException":
+            raise Exception(f"The request was invalid due to: {e}")
+        raise Exception(f"The request failed because of: {e}")
+
+    secret = response.get("SecretString")
+    if isinstance(secret, str):
+        # Secret is stored as a JSON-like string, e.g. {"slack_token": "xoxb-..."}
+        secret = eval(secret)  # noqa: S307 - matches existing repo pattern
+    return secret
 
 
 def write_df_to_single_csv(df, spark_tmp_dir: str, final_csv_path: str) -> None:
@@ -361,7 +387,8 @@ spark.conf.set("spark.sql.parquet.int96RebaseModeInRead", "LEGACY")
 # decrypt the `email` column from uid_db_gold_pii.customers.
 spark.udf.registerJavaFunction("decryptFunction", "com.piixie.SparkDecrypt")
 
-slack_client = WebClient(token=SLACK_TOKEN)
+slack_token = get_secrets(SLACK_SECRET_NAME)["slack_token"]
+slack_client = WebClient(token=slack_token)
 
 # Track Spark caches and local artifacts so the `finally` block can clean up.
 cached_dfs = []
