@@ -32,10 +32,7 @@ in the Slack summary.
 """
 
 import os
-import glob
-import shutil
 import traceback
-import uuid
 from datetime import datetime, timedelta
 
 import boto3
@@ -118,38 +115,24 @@ def get_secrets(secret_name: str, region_name: str = SLACK_SECRET_REGION) -> dic
     return secret
 
 
-def write_df_to_single_csv(df, spark_tmp_dir: str, final_csv_path: str) -> None:
-    """Write a Spark DataFrame to a single CSV file with a header row.
+def write_df_to_single_csv(df, final_csv_path: str) -> None:
+    """Convert a (small) Spark DataFrame to pandas and write a single local CSV.
 
-    Spark writes a directory of part files; we coalesce to one partition and
-    then copy the single part file out to a deterministic path. If the input
-    DataFrame is empty (no part file produced), a header-only CSV is written
-    using the DataFrame's schema so that the audit team always receives a
-    well-formed file.
+    NOTE: This is intentionally NOT using `df.write.csv(...)`. On EMR/YARN the
+    default filesystem is HDFS, so `df.write.csv("/tmp/...")` writes part
+    files to HDFS (not the driver's local /tmp), and a subsequent local
+    `glob` finds nothing. Since the high-risk DataFrames here are small
+    (a few hundred rows at most), pulling to pandas and writing locally is
+    both simpler and more reliable.
     """
-    (
-        df.coalesce(1)
-        .write.mode("overwrite")
-        .option("header", "true")
-        .csv(spark_tmp_dir)
-    )
-
     os.makedirs(os.path.dirname(final_csv_path), exist_ok=True)
-
-    part_files = sorted(glob.glob(os.path.join(spark_tmp_dir, "part-*.csv")))
-    if part_files:
-        shutil.copy(part_files[0], final_csv_path)
-    else:
-        with open(final_csv_path, "w") as f:
-            f.write(",".join(df.columns) + "\n")
+    df.toPandas().to_csv(final_csv_path, index=False)
 
 
 def cleanup_path(path: str) -> None:
     if not path:
         return
-    if os.path.isdir(path):
-        shutil.rmtree(path, ignore_errors=True)
-    elif os.path.isfile(path):
+    if os.path.isfile(path):
         try:
             os.remove(path)
         except Exception:
@@ -468,22 +451,18 @@ try:
         )
 
     # ============================================================
-    # 3) WRITE HIGH-RISK CSVs LOCALLY
+    # 3) WRITE HIGH-RISK CSVs LOCALLY (via pandas — safe for small DFs)
     # ============================================================
-    run_ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
     csv_paths = {}
 
     for label in ("DSA", "DCA"):
-        spark_tmp_dir = os.path.join(LOCAL_TMP_DIR, f"{label}_flagged_{run_ts}")
         final_csv = os.path.join(
             LOCAL_TMP_DIR,
             f"{label}_High_Risk_Email_Data_{intended_date_str}.csv",
         )
-        artifacts.extend([spark_tmp_dir, final_csv])
+        artifacts.append(final_csv)
 
-        write_df_to_single_csv(
-            per_product[label]["flagged_df"], spark_tmp_dir, final_csv
-        )
+        write_df_to_single_csv(per_product[label]["flagged_df"], final_csv)
         csv_paths[label] = final_csv
         log(f"Wrote {final_csv}")
 
